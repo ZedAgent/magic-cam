@@ -71,7 +71,7 @@
     <canvas id="dbg"></canvas>
     <div id="zoom" class="glass"><span data-z=".5">.5</span><span data-z="1" class="on">1×</span><span data-z="2">2</span></div>
     <div id="focus"></div>
-    <div id="start">Tap to start<br>then swipe up once to hide the browser bar</div>
+    <div id="start"></div>
   </div>
   <div id="bottom">
     <div id="modes" class="glass"><span>VIDEO</span><span class="on">PHOTO</span></div>
@@ -118,6 +118,10 @@
 
 <script>
 'use strict';
+const VERSION = 8;   // shown at the bottom of the six-dot menu; bump on every release (and in version.json)
+let latest = null;
+fetch('version.json?t=' + Date.now(), { cache: 'no-store' }).then(r => r.json()).then(j => { latest = j.v;
+  if (j.v > VERSION && !/[?&]v=/.test(location.search)) location.replace(location.pathname + '?v=' + j.v); }).catch(() => {});
 const $ = id => document.getElementById(id);
 const CW = 500, CH = 700;           // card texture size
 const DW = 360, DH = 480;           // detector frame size (3:4, same crop as the viewfinder)
@@ -175,8 +179,8 @@ function refreshCard() {
 const glc = $('gl'), gl = glc.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
 const VS = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';
 const FS = `precision highp float;
-uniform sampler2D uVid,uCard,uFing; uniform vec2 uRes; uniform vec4 uCrop; uniform mat3 uHinv;
-uniform float uAlpha,uMask,uTime; uniform vec3 uT0,uT1,uT2,uT3;
+uniform sampler2D uVid,uCard,uFing,uLight; uniform vec2 uRes; uniform vec4 uCrop; uniform mat3 uHinv;
+uniform float uAlpha,uMask,uTime; uniform vec3 uBlack;
 vec3 vid(vec2 p){return texture2D(uVid,uCrop.xy+p*uCrop.zw).rgb;}
 void main(){
  vec2 p=vec2(gl_FragCoord.x/uRes.x,1.-gl_FragCoord.y/uRes.y);
@@ -187,9 +191,8 @@ void main(){
    float sd=length(max(d,0.))+min(max(d.x,d.y),0.)-.13;
    float inside=1.-smoothstep(-.03,.0,sd);
    if(inside>0.){
-    vec2 w=clamp((uv-.25)*2.,0.,1.);
-    vec3 t=mix(mix(uT0,uT1,w.x),mix(uT2,uT3,w.x),w.y);
-    vec3 c=texture2D(uCard,clamp(uv,0.,1.)).rgb*t;
+    vec3 t=texture2D(uLight,clamp(uv,0.,1.)).rgb;
+    vec3 c=uBlack+texture2D(uCard,clamp(uv,0.,1.)).rgb*max(t-uBlack,0.);
     float m=uMask>.5?smoothstep(.25,.6,texture2D(uFing,clamp(uv,0.,1.)).r):0.;
     c+=(fract(sin(dot(gl_FragCoord.xy+uTime,vec2(12.9898,78.233)))*43758.5453)-.5)*.035;
     col=mix(base,c,inside*uAlpha*(1.-m));
@@ -207,8 +210,8 @@ function mkTex(unit) { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE
   for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
     gl.texParameteri(gl.TEXTURE_2D, k, v);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array([0,0,0])); return t; }
-const texVid = mkTex(0), texCard = mkTex(1), texFing = mkTex(2);
-gl.uniform1i(U('uVid'), 0); gl.uniform1i(U('uCard'), 1); gl.uniform1i(U('uFing'), 2); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+const texVid = mkTex(0), texCard = mkTex(1), texFing = mkTex(2), texLight = mkTex(3);
+gl.uniform1i(U('uVid'), 0); gl.uniform1i(U('uCard'), 1); gl.uniform1i(U('uFing'), 2); gl.uniform1i(U('uLight'), 3); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
 /* ---------- geometry helpers ---------- */
 // homography taking the unit square (0,0)(1,0)(1,1)(0,1) to quad q (4 [x,y]); returns its inverse, column-major for GLSL
@@ -300,13 +303,36 @@ function quadOf(s, e, px) {
   const fill = (e - s) / ah;
   return { q: rq, shortFirst: s0 < s1, kind: fill > .32 ? 'face' : 'back', s, e };
 }
-// lighting: average colour of the card's white areas in each quarter of the card
-function tints(r, hinv, px) {
-  const acc = [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]], all = [0,0,0,0];
-  for (let k = r.s; k < r.e; k += 3) { const i = queue[k], x = (i % DW + .5) / DW, y = (((i / DW) | 0) + .5) / DH, uv = applyInv(hinv, x, y);
-    const a = acc[(uv[0] > .5 ? 1 : 0) + (uv[1] > .5 ? 2 : 0)], j = i * 4;
-    a[0] += px[j]; a[1] += px[j + 1]; a[2] += px[j + 2]; a[3]++; all[0] += px[j]; all[1] += px[j + 1]; all[2] += px[j + 2]; all[3]++; }
-  return acc.map(a => { const b = a[3] > 15 ? a : all; return [b[0] / b[3] / 255, b[1] / b[3] / 255, b[2] / b[3] / 255]; });
+// lighting: a coarse map of how the real card's white paper looks across the card (brightness, colour, shadows),
+// plus how dark its darkest ink looks. The replacement is re-lit with both.
+const GW = 6, GH = 8, SUB = 7;
+let tint = null, black = [.04, .04, .04], lightDirty = true;
+const lbuf = new Uint8Array(GW * GH * 3), cellV = new Float32Array(SUB * SUB), cellJ = new Int32Array(SUB * SUB);
+function updateLight(hinv, px, snap) {
+  const [a, b, c, d, e, f, g, h] = hinv.fwd, cur = new Float32Array(GW * GH * 3), ok = new Uint8Array(GW * GH), floor = .45 * lastThr;
+  let dk = [0, 0, 0, 0], wsum = 0, wn = 0;
+  for (let gy = 0; gy < GH; gy++) for (let gx = 0; gx < GW; gx++) { let n = 0, mx = 0;
+    for (let sy = 0; sy < SUB; sy++) for (let sx = 0; sx < SUB; sx++) { const u = (gx + (sx + .5) / SUB) / GW, v = (gy + (sy + .5) / SUB) / GH, z = g * u + h * v + 1;
+      const X = ((a * u + b * v + c) / z * DW) | 0, Y = ((d * u + e * v + f) / z * DH) | 0; if (X < 0 || Y < 0 || X >= DW || Y >= DH) continue;
+      const j = (Y * DW + X) * 4, r = px[j], gg = px[j + 1], bb = px[j + 2], hi = Math.max(r, gg, bb), lo = Math.min(r, gg, bb);
+      if (hi - lo < .3 * hi && hi > floor) { cellV[n] = hi; cellJ[n++] = j; if (hi > mx) mx = hi; }            // paper (also in shadow)
+      else if (hi < .3 * lastThr) { dk[0] += r; dk[1] += gg; dk[2] += bb; dk[3]++; } }                         // dark ink
+    if (n < 14) continue;                                    // too little paper showing here to trust
+    let R = 0, G = 0, B = 0, m = 0; for (let k = 0; k < n; k++) if (cellV[k] > .85 * mx) { const j = cellJ[k]; R += px[j]; G += px[j + 1]; B += px[j + 2]; m++; }
+    const o = (gy * GW + gx) * 3; cur[o] = R / m / 255; cur[o + 1] = G / m / 255; cur[o + 2] = B / m / 255; ok[gy * GW + gx] = 1; wsum += (R + G + B) / m / 765; wn++; }
+  if (!wn) return;
+  // cells with no paper visible (covered by ink, a finger, or off screen) borrow from their neighbours
+  for (let pass = 0; pass < GW + GH; pass++) { let left = 0; const ok2 = ok.slice();
+    for (let i = 0; i < GW * GH; i++) { if (ok[i]) continue; const x = i % GW, y = (i / GW) | 0; let R = 0, G = 0, B = 0, m = 0;
+      for (const [dx, dy] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= GW || yy >= GH || !ok[yy * GW + xx]) continue;
+        const o = (yy * GW + xx) * 3; R += cur[o]; G += cur[o + 1]; B += cur[o + 2]; m++; }
+      if (m) { cur[i * 3] = R / m; cur[i * 3 + 1] = G / m; cur[i * 3 + 2] = B / m; ok2[i] = 1; } else left++; }
+    ok.set(ok2); if (!left) break; }
+  const k = snap || !tint ? 1 : .3; if (!tint) tint = new Float32Array(GW * GH * 3);
+  for (let i = 0; i < tint.length; i++) tint[i] += (cur[i] - tint[i]) * k;
+  const wmean = wsum / wn, nb = dk[3] > 12 ? [dk[0] / dk[3] / 255, dk[1] / dk[3] / 255, dk[2] / dk[3] / 255] : [.07 * wmean, .07 * wmean, .07 * wmean];
+  black = black.map((v, i) => v + (Math.min(nb[i], .35 * wmean) - v) * (snap ? 1 : .15));
+  lightDirty = true;
 }
 
 /* ---------- finger mask: skin-coloured areas that reach in from the card's edge ---------- */
@@ -318,7 +344,7 @@ function fingers(hinv, t, px) {
     const u = (x + .5) / FW, v = (y + .5) / FH, z = g * u + h * v + 1;
     const X = ((a * u + b * v + c) / z * DW) | 0, Y = ((d * u + e * v + f) / z * DH) | 0; fing[i] = 0;
     if (X < 0 || Y < 0 || X >= DW || Y >= DH) { fskin[i] = 0; continue; }
-    const tq = t[(u > .5 ? 1 : 0) + (v > .5 ? 2 : 0)], j = (Y * DW + X) * 4, r = px[j] / 255 / tq[0], gg = px[j + 1] / 255 / tq[1], bb = px[j + 2] / 255 / tq[2], mx = Math.max(r, gg, bb), mn = Math.min(r, gg, bb);
+    const to = (Math.min(GW - 1, (u * GW) | 0) + Math.min(GH - 1, (v * GH) | 0) * GW) * 3, j = (Y * DW + X) * 4, r = px[j] / 255 / (t[to] + .02), gg = px[j + 1] / 255 / (t[to + 1] + .02), bb = px[j + 2] / 255 / (t[to + 2] + .02), mx = Math.max(r, gg, bb), mn = Math.min(r, gg, bb);
     fskin[i] = (mx - mn > .24 * mx && mx - mn < .64 * mx && r > 1.12 * gg && gg >= bb - .03 && gg > .45 * r && bb > .3 * r && r > .25) ? 1 : 0;   // skin, not red/yellow ink
   }
   // flood in from the border; keep regions big enough to be a finger
@@ -337,7 +363,7 @@ function fingers(hinv, t, px) {
 }
 
 /* ---------- tracking state ---------- */
-let quad = null, tint = null, lastSeen = -1e9, alpha = 0, kind = '', lastThr = 128, disagree = 0;
+let quad = null, lastSeen = -1e9, alpha = 0, kind = '', lastThr = 128, disagree = 0;
 function track(r, px, now) {
   // choose which corner is the card's top-left: top edge must be a short side
   let cands = r.shortFirst ? [0, 2] : [1, 3], q;
@@ -346,8 +372,7 @@ function track(r, px, now) {
   if (fresh) { const a = rot(cands[0]), b = rot(cands[1]); q = (a[0][1] + a[1][1] <= b[0][1] + b[1][1]) ? a : b; }
   else { let bd = 1e9; for (const k of [0, 1, 2, 3]) { const c = rot(k); let d = 0; for (let i = 0; i < 4; i++) d += dist(c[i], quad[i]); if (d < bd) { bd = d; q = c; } } }
   const hinv = invHomography(q); if (!hinv) return;
-  const t = tints(r, hinv, px);
-  quad = q; tint = t;
+  quad = q; updateLight(hinv, px, true); if (!tint) { quad = null; return; }
   const hs = invHomography(quad); if (hs) fingers(hs, tint, px);
   lastSeen = now; kind = r.kind;
 }
@@ -423,7 +448,7 @@ function edgeTrack(px) {
   // steady hand = heavy smoothing, real movement = follow immediately
   for (let i = 0; i < 4; i++) { const dpx = Math.hypot((nq[i][0] - quad[i][0]) * DW, (nq[i][1] - quad[i][1]) * DH), al = Math.min(1, Math.max(.2, (dpx - .4) / 2.5));
     quad[i] = [quad[i][0] + (nq[i][0] - quad[i][0]) * al, quad[i][1] + (nq[i][1] - quad[i][1]) * al]; }
-  const hs = invHomography(quad); if (hs) fingers(hs, tint, px);
+  const hs = invHomography(quad); if (hs) { updateLight(hs, px, false); fingers(hs, tint, px); }
   return true;
 }
 
@@ -449,9 +474,9 @@ function frame(now) {
   const live = quad && now - lastSeen < 600;
   if (live) {
     if (edgeTrack(px)) { lastSeen = now;
-      // the from-scratch detector is only a cross-check now: refresh the lighting, and re-lock if the two disagree for a while
+      // the from-scratch detector is only a cross-check now: re-lock if the two disagree for a while
       if (r) { let best = 1e9; for (let k = 0; k < 4; k++) { let dd = 0; for (let i = 0; i < 4; i++) dd += Math.hypot(r.q[(i + k) % 4][0] - quad[i][0] * DW, r.q[(i + k) % 4][1] - quad[i][1] * DH); best = Math.min(best, dd / 4); }
-        if (best < 6) { disagree = 0; const hs = invHomography(quad); if (hs) { const t = tints(r, hs, px); tint = tint.map((c, i) => c.map((v, j) => v + (t[i][j] - v) * .2)); } }
+        if (best < 6) disagree = 0;
         else if (best < 60 && ++disagree > 8) { disagree = 0; track(r, px, now); } } }
     else if (r) { const c = k => (r.q[0][k] + r.q[1][k] + r.q[2][k] + r.q[3][k]) / 4 / (k ? DH : DW) - (quad[0][k] + quad[1][k] + quad[2][k] + quad[3][k]) / 4;
       if (Math.hypot(c(0), c(1)) < .2) { track(r, px, now); } }
@@ -471,7 +496,10 @@ function frame(now) {
   gl.uniform2f(U('uRes'), w, h); gl.uniform4fv(U('uCrop'), crop);
   gl.uniform1f(U('uTime'), (now % 1000) / 7); gl.uniform1f(U('uAlpha'), quad ? alpha : 0); gl.uniform1f(U('uMask'), +S.mask);
   if (quad) { gl.uniformMatrix3fv(U('uHinv'), false, invHomography(quad) || [1,0,0,0,1,0,0,0,1]);
-    ['uT0', 'uT1', 'uT2', 'uT3'].forEach((n, i) => gl.uniform3fv(U(n), tint[i])); }
+    gl.uniform3fv(U('uBlack'), black);
+    if (lightDirty) { for (let i = 0; i < lbuf.length; i++) lbuf[i] = Math.max(0, Math.min(255, tint[i] * 255));
+      gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, texLight);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, GW, GH, 0, gl.RGB, gl.UNSIGNED_BYTE, lbuf); lightDirty = false; } }
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   // testing outline
   const dc = $('dbg'); if (dc.width !== w) { dc.width = w; dc.height = h; }
@@ -479,7 +507,7 @@ function frame(now) {
   if (S.dbg === '1' && quad && now - lastSeen < 600) { g.strokeStyle = '#0f0'; g.lineWidth = 2 * dpr; g.beginPath();
     quad.forEach((p, i) => g[i ? 'lineTo' : 'moveTo'](p[0] * w, p[1] * h)); g.closePath(); g.stroke();
     g.fillStyle = '#0f0'; g.font = 12 * dpr + 'px sans-serif'; g.fillText(kind + (armed ? ' · armed' : ' · revealed'), quad[0][0] * w, quad[0][1] * h - 6 * dpr); }
-  window.__dbg = { quad, kind, armed, alpha, tint };
+  window.__dbg = { quad, kind, armed, alpha, black };
 }
 
 /* ---------- the change: shake (or shutter) ---------- */
@@ -507,7 +535,7 @@ async function begin() {
   try { await startCam(); $('start').style.display = 'none'; requestAnimationFrame(frame); }
   catch (e) { $('start').textContent = 'Camera not available: ' + e.message; }
 }
-if (window.navigator.standalone || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches) { document.body.classList.add('standalone'); $('start').textContent = 'Tap to start'; }
+if (window.navigator.standalone || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches) { document.body.classList.add('standalone'); }
 $('start').addEventListener('click', begin, { once: true });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'visible' || !stream) return; keepAwake();
   if (stream.getTracks().some(t => t.readyState === 'ended') || video.paused) startCam().catch(() => {}); });
@@ -539,7 +567,7 @@ $('file').addEventListener('change', e => { const f = e.target.files[0]; if (!f)
     c.getContext('2d').drawImage(im, (CW - w) / 2, (CH - h) / 2, w, h); S.img = c.toDataURL('image/jpeg', .85); S.src = 'upload'; save();
     URL.revokeObjectURL(im.src); refreshCard(); $('status').textContent = 'Picture saved on this phone.'; };
   im.src = URL.createObjectURL(f); });
-$('dots').addEventListener('click', () => { $('menu').classList.add('open'); $('status').textContent = 'Shake sensor: ' + motionState + '.'; });
+$('dots').addEventListener('click', () => { $('menu').classList.add('open'); $('status').textContent = 'Version ' + VERSION + (latest == null ? ' (could not check for updates)' : latest > VERSION ? ' — version ' + latest + ' is out: close this tab and open the link again' : ' (latest)') + ' · Shake sensor: ' + motionState + '.'; });
 $('arm').addEventListener('click', () => { rearm(); $('menu').classList.remove('open'); });
 $('menu').addEventListener('click', e => { if (e.target === $('menu')) $('menu').classList.remove('open'); });
 showSrc();
