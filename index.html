@@ -160,11 +160,9 @@ function refreshCard() {
 const glc = $('gl'), gl = glc.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
 const VS = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';
 const FS = `precision highp float;
-uniform sampler2D uVid,uCard; uniform vec2 uRes,uPx; uniform vec4 uCrop; uniform mat3 uHinv;
+uniform sampler2D uVid,uCard,uFing; uniform vec2 uRes; uniform vec4 uCrop; uniform mat3 uHinv;
 uniform float uAlpha,uMask; uniform vec3 uT0,uT1,uT2,uT3;
 vec3 vid(vec2 p){return texture2D(uVid,uCrop.xy+p*uCrop.zw).rgb;}
-float skin(vec3 c,vec3 t){vec3 n=c/max(t,vec3(.05));float mx=max(n.r,max(n.g,n.b)),mn=min(n.r,min(n.g,n.b));float s=(mx-mn)/max(mx,.001);
- return smoothstep(.16,.26,s)*(1.-smoothstep(.62,.74,s))*step(n.b,n.g+.03)*step(n.g,n.r)*smoothstep(.25,.4,n.r);}
 void main(){
  vec2 p=vec2(gl_FragCoord.x/uRes.x,1.-gl_FragCoord.y/uRes.y);
  vec3 base=vid(p),col=base;
@@ -177,9 +175,7 @@ void main(){
     vec2 w=clamp((uv-.25)*2.,0.,1.);
     vec3 t=mix(mix(uT0,uT1,w.x),mix(uT2,uT3,w.x),w.y);
     vec3 c=texture2D(uCard,clamp(uv,0.,1.)).rgb*t;
-    float m=0.;
-    if(uMask>.5){m=skin(base,t);
-     for(int i=0;i<8;i++){float a=float(i)*.7854;m=min(m,skin(vid(p+vec2(cos(a),sin(a))*uPx),t));}}
+    float m=uMask>.5?smoothstep(.25,.6,texture2D(uFing,clamp(uv,0.,1.)).r):0.;
     col=mix(base,c,inside*uAlpha*(1.-m));
    }}}
  gl_FragColor=vec4(col,1.);}`;
@@ -195,8 +191,8 @@ function mkTex(unit) { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE
   for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
     gl.texParameteri(gl.TEXTURE_2D, k, v);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array([0,0,0])); return t; }
-const texVid = mkTex(0), texCard = mkTex(1);
-gl.uniform1i(U('uVid'), 0); gl.uniform1i(U('uCard'), 1);
+const texVid = mkTex(0), texCard = mkTex(1), texFing = mkTex(2);
+gl.uniform1i(U('uVid'), 0); gl.uniform1i(U('uCard'), 1); gl.uniform1i(U('uFing'), 2); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
 /* ---------- geometry helpers ---------- */
 // homography taking the unit square (0,0)(1,0)(1,1)(0,1) to quad q (4 [x,y]); returns its inverse, column-major for GLSL
@@ -207,7 +203,9 @@ function invHomography(q) {
   const g = (sx * dy2 - dx2 * sy) / den, h = (dx1 * sy - sx * dy1) / den;
   const a = x1 - x0 + g * x1, b = x3 - x0 + h * x3, c = x0, d = y1 - y0 + g * y1, e = y3 - y0 + h * y3, f = y0;
   const A = e - f * h, B = c * h - b, C = b * f - c * e, D = f * g - d, E = a - c * g, F = c * d - a * f, G = d * h - e * g, H = b * g - a * h, I = a * e - b * d;
-  return [A, D, G, B, E, H, C, F, I];   // inverse (adjugate; scale irrelevant), column-major
+  const inv = [A, D, G, B, E, H, C, F, I];   // inverse (adjugate; scale irrelevant), column-major
+  inv.fwd = [a, b, c, d, e, f, g, h];
+  return inv;
 }
 const applyInv = (m, x, y) => { const z = m[2] * x + m[5] * y + m[8]; return [(m[0] * x + m[3] * y + m[6]) / z, (m[1] * x + m[4] * y + m[7]) / z]; };
 const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
@@ -284,7 +282,7 @@ function quadOf(s, e, px) {
   const lo = Math.min(s0, s1), hi = Math.max(s0, s1);
   if (lo < 24 || hi / lo < 1.08 || hi / lo > 2.1) return null;
   const fill = (e - s) / ah;
-  return { q: rq, shortFirst: s0 < s1, kind: fill > .38 ? 'face' : 'back', s, e };
+  return { q: rq, shortFirst: s0 < s1, kind: fill > .32 ? 'face' : 'back', s, e };
 }
 // lighting: average colour of the card's white areas in each quarter of the card
 function tints(r, hinv, px) {
@@ -293,6 +291,33 @@ function tints(r, hinv, px) {
     const a = acc[(uv[0] > .5 ? 1 : 0) + (uv[1] > .5 ? 2 : 0)], j = i * 4;
     a[0] += px[j]; a[1] += px[j + 1]; a[2] += px[j + 2]; a[3]++; all[0] += px[j]; all[1] += px[j + 1]; all[2] += px[j + 2]; all[3]++; }
   return acc.map(a => { const b = a[3] > 15 ? a : all; return [b[0] / b[3] / 255, b[1] / b[3] / 255, b[2] / b[3] / 255]; });
+}
+
+/* ---------- finger mask: skin-coloured areas that reach in from the card's edge ---------- */
+const FW = 48, FH = 68, fing = new Uint8Array(FW * FH), fskin = new Uint8Array(FW * FH), fq = new Int32Array(FW * FH);
+let fingDirty = true;
+function fingers(hinv, t, px) {
+  const [a, b, c, d, e, f, g, h] = hinv.fwd, tr = (t[0][0] + t[1][0] + t[2][0] + t[3][0]) / 4, tg = (t[0][1] + t[1][1] + t[2][1] + t[3][1]) / 4, tb = (t[0][2] + t[1][2] + t[2][2] + t[3][2]) / 4;
+  for (let y = 0, i = 0; y < FH; y++) for (let x = 0; x < FW; x++, i++) {
+    const u = (x + .5) / FW, v = (y + .5) / FH, z = g * u + h * v + 1;
+    const X = ((a * u + b * v + c) / z * DW) | 0, Y = ((d * u + e * v + f) / z * DH) | 0; fing[i] = 0;
+    if (X < 0 || Y < 0 || X >= DW || Y >= DH) { fskin[i] = 0; continue; }
+    const j = (Y * DW + X) * 4, r = px[j] / 255 / tr, gg = px[j + 1] / 255 / tg, bb = px[j + 2] / 255 / tb, mx = Math.max(r, gg, bb), mn = Math.min(r, gg, bb);
+    fskin[i] = (mx - mn > .15 * mx && mx - mn < .64 * mx && r >= gg && gg >= bb - .03 && gg > .45 * r && bb > .3 * r && r > .25) ? 1 : 0;   // skin, not red/yellow ink
+  }
+  // flood in from the border; keep regions big enough to be a finger
+  for (let i = 0; i < FW * FH; i++) { const x = i % FW, y = (i / FW) | 0;
+    if (!(x === 0 || y === 0 || x === FW - 1 || y === FH - 1) || fskin[i] !== 1) continue;
+    let qh = 0, qt = 0; fq[qt++] = i; fskin[i] = 2;
+    while (qh < qt) { const k = fq[qh++], kx = k % FW;
+      if (kx > 0 && fskin[k - 1] === 1) { fskin[k - 1] = 2; fq[qt++] = k - 1; }
+      if (kx < FW - 1 && fskin[k + 1] === 1) { fskin[k + 1] = 2; fq[qt++] = k + 1; }
+      if (k >= FW && fskin[k - FW] === 1) { fskin[k - FW] = 2; fq[qt++] = k - FW; }
+      if (k < FW * FH - FW && fskin[k + FW] === 1) { fskin[k + FW] = 2; fq[qt++] = k + FW; } }
+    if (qt >= 12) for (let n = 0; n < qt; n++) { const k = fq[n], kx = k % FW; fing[k] = 255;   // + 1 cell of padding around it
+      if (kx > 0) fing[k - 1] = 255; if (kx < FW - 1) fing[k + 1] = 255; if (k >= FW) fing[k - FW] = 255; if (k < FW * FH - FW) fing[k + FW] = 255; }
+  }
+  fingDirty = true;
 }
 
 /* ---------- tracking state ---------- */
@@ -310,6 +335,7 @@ function track(r, px, now) {
   else { for (let i = 0; i < 4; i++) { const a = Math.min(1, Math.max(.3, dist(q[i], quad[i]) * 60));
            quad[i] = [quad[i][0] + (q[i][0] - quad[i][0]) * a, quad[i][1] + (q[i][1] - quad[i][1]) * a]; }
          tint = tint.map((c, i) => c.map((v, j) => v + (t[i][j] - v) * .25)); }
+  const hs = invHomography(quad); if (hs) fingers(hs, tint, px);
   lastSeen = now; kind = r.kind;
 }
 
@@ -340,7 +366,9 @@ function frame(now) {
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
   if (cardDirty) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texCard);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, cardCanvas); cardDirty = false; }
-  gl.uniform2f(U('uRes'), w, h); gl.uniform4fv(U('uCrop'), crop); gl.uniform2f(U('uPx'), 4 * dpr / w, 4 * dpr / h);
+  if (fingDirty) { gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texFing);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, FW, FH, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, fing); fingDirty = false; }
+  gl.uniform2f(U('uRes'), w, h); gl.uniform4fv(U('uCrop'), crop);
   gl.uniform1f(U('uAlpha'), quad ? alpha : 0); gl.uniform1f(U('uMask'), +S.mask);
   if (quad) { gl.uniformMatrix3fv(U('uHinv'), false, invHomography(quad) || [1,0,0,0,1,0,0,0,1]);
     ['uT0', 'uT1', 'uT2', 'uT3'].forEach((n, i) => gl.uniform3fv(U(n), tint[i])); }
