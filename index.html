@@ -118,7 +118,7 @@
 
 <script>
 'use strict';
-const VERSION = 8;   // shown at the bottom of the six-dot menu; bump on every release (and in version.json)
+const VERSION = 9;   // shown at the bottom of the six-dot menu; bump on every release (and in version.json)
 let latest = null;
 fetch('version.json?t=' + Date.now(), { cache: 'no-store' }).then(r => r.json()).then(j => { latest = j.v;
   if (j.v > VERSION && !/[?&]v=/.test(location.search)) location.replace(location.pathname + '?v=' + j.v); }).catch(() => {});
@@ -248,11 +248,11 @@ function intersect(l1, l2) { const [p, r] = l1, [q, s] = l2, den = r[0] * s[1] -
 /* ---------- card detector: finds the biggest bright, colourless, card-shaped quad ---------- */
 const det = document.createElement('canvas'); det.width = DW; det.height = DH;
 const dctx = det.getContext('2d', { willReadFrequently: true });
-const N = DW * DH, val = new Uint8Array(N), mask = new Uint8Array(N), queue = new Int32Array(N);
+const N = DW * DH, val = new Uint8Array(N), mask = new Uint8Array(N), lowsat = new Uint8Array(N), queue = new Int32Array(N);
 function detect(px) {
   const hist = new Uint32Array(256);
   for (let i = 0, j = 0; i < N; i++, j += 4) { const r = px[j], g = px[j + 1], b = px[j + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-    val[i] = mx; hist[mx]++; mask[i] = (mx - mn) < .3 * mx ? 1 : 0; }
+    val[i] = mx; hist[mx]++; lowsat[i] = (mx - mn) < .3 * mx ? 1 : 0; }
   // Otsu threshold + bright percentile, so it adapts to the light level
   let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
   let wB = 0, sB = 0, best = 0, otsu = 128, acc = 0, p98 = 255;
@@ -260,20 +260,26 @@ function detect(px) {
     const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF); if (v > best) { best = v; otsu = i; } }
   for (let i = 255; i >= 0; i--) { acc += hist[i]; if (acc > N * .02) { p98 = i; break; } }
   const thr = Math.max(otsu, .6 * p98, 50); lastThr = thr;
-  for (let i = 0; i < N; i++) mask[i] = mask[i] && val[i] > thr ? 1 : 0;
-  // connected components (mask: 1 = unvisited white, 2 = visited)
-  const comps = [];
-  for (let s = 0, qh = 0; s < N; s++) { if (mask[s] !== 1) continue;
-    const start = qh; let qt = qh; queue[qt++] = s; mask[s] = 2;
-    while (qh < qt) { const i = queue[qh++], x = i % DW;
-      if (x > 0 && mask[i - 1] === 1) { mask[i - 1] = 2; queue[qt++] = i - 1; }
-      if (x < DW - 1 && mask[i + 1] === 1) { mask[i + 1] = 2; queue[qt++] = i + 1; }
-      if (i >= DW && mask[i - DW] === 1) { mask[i - DW] = 2; queue[qt++] = i - DW; }
-      if (i < N - DW && mask[i + DW] === 1) { mask[i + DW] = 2; queue[qt++] = i + DW; } }
-    if (qt - start >= N * .005) comps.push([start, qt]);
+  // Try twice. First with a low brightness bar, so a card that is partly in shadow is found whole (the shaded part
+  // only has to be attached to a properly bright part). If that blob isn't card-shaped, fall back to bright-only.
+  for (const weak of [true, false]) { const th = weak ? .5 * thr : thr;
+    for (let i = 0; i < N; i++) mask[i] = lowsat[i] && val[i] > th ? 1 : 0;
+    const comps = [];
+    for (let s = 0, qh = 0; s < N; s++) { if (mask[s] !== 1) continue;
+      const start = qh; let qt = qh, strong = 0; queue[qt++] = s; mask[s] = 2;
+      while (qh < qt) { const i = queue[qh++], x = i % DW; if (val[i] > thr) strong++;
+        if (x > 0 && mask[i - 1] === 1) { mask[i - 1] = 2; queue[qt++] = i - 1; }
+        if (x < DW - 1 && mask[i + 1] === 1) { mask[i + 1] = 2; queue[qt++] = i + 1; }
+        if (i >= DW && mask[i - DW] === 1) { mask[i - DW] = 2; queue[qt++] = i - DW; }
+        if (i < N - DW && mask[i + DW] === 1) { mask[i + DW] = 2; queue[qt++] = i + DW; } }
+      if (qt - start >= N * .005 && strong >= N * .001) comps.push([start, qt]);
+    }
+    comps.sort((a, b) => (b[1] - b[0]) - (a[1] - a[0]));
+    for (const [s, e] of comps.slice(0, 3)) { const r = quadOf(s, e, px); if (r) { weakMode = weak; edgeThr = th; return r; } }
   }
-  comps.sort((a, b) => (b[1] - b[0]) - (a[1] - a[0]));
-  for (const [s, e] of comps.slice(0, 3)) { const r = quadOf(s, e, px); if (r) return r; }
+  // nothing card-shaped this frame: leave the mask the way the edge-follower last used it
+  edgeThr = weakMode ? .5 * thr : thr;
+  for (let i = 0; i < N; i++) mask[i] = lowsat[i] && val[i] > edgeThr ? 1 : 0;
   return null;
 }
 function quadOf(s, e, px) {
@@ -363,14 +369,14 @@ function fingers(hinv, t, px) {
 }
 
 /* ---------- tracking state ---------- */
-let quad = null, lastSeen = -1e9, alpha = 0, kind = '', lastThr = 128, disagree = 0;
+let quad = null, lastSeen = -1e9, alpha = 0, kind = '', lastThr = 128, edgeThr = 128, weakMode = true, disagree = 0;
 function track(r, px, now) {
   // choose which corner is the card's top-left: top edge must be a short side
   let cands = r.shortFirst ? [0, 2] : [1, 3], q;
   const rot = k => [0, 1, 2, 3].map(i => r.q[(i + k) % 4].map((v, ax) => v / (ax ? DH : DW)));
   const fresh = !quad || now - lastSeen > 2000;
   if (fresh) { const a = rot(cands[0]), b = rot(cands[1]); q = (a[0][1] + a[1][1] <= b[0][1] + b[1][1]) ? a : b; }
-  else { let bd = 1e9; for (const k of [0, 1, 2, 3]) { const c = rot(k); let d = 0; for (let i = 0; i < 4; i++) d += dist(c[i], quad[i]); if (d < bd) { bd = d; q = c; } } }
+  else { let bd = 1e9; for (const k of cands) { const c = rot(k); let d = 0; for (let i = 0; i < 4; i++) d += dist(c[i], quad[i]); if (d < bd) { bd = d; q = c; } } }
   const hinv = invHomography(q); if (!hinv) return;
   quad = q; updateLight(hinv, px, true); if (!tint) { quad = null; return; }
   const hs = invHomography(quad); if (hs) fingers(hs, tint, px);
@@ -395,9 +401,11 @@ function edgeSamples(P, R, per) {
         if (white(p0[0], p0[1]) && white(p1[0], p1[1]) && !white(p2[0], p2[1]) && !white(p3[0], p3[1])) bs = s2; }
       if (bs === null) continue;
       const o = at(bs + 3); if (o[0] <= 0 || o[1] <= 0 || o[0] >= DW - 1 || o[1] >= DH - 1) continue;   // that "edge" is the edge of the picture
-      const pi = at(bs), po = at(bs + 1), vi = val[pi[1] * DW + pi[0]], vo = val[po[1] * DW + po[0]];
-      const frac = vi > lastThr && lastThr >= vo ? (vi - lastThr) / (vi - vo) : .5;                      // sub-pixel edge position
-      rows.push({ k, t, nx, ny, qx: x - cx, qy: y - cy, d: bs + frac }); } }
+      // sub-pixel edge position: where brightness crosses half-way between "on the card" and "off the card"
+      const V = s2 => { const q = at(s2); return q[0] < 0 || q[1] < 0 || q[0] >= DW || q[1] >= DH ? 0 : val[q[1] * DW + q[0]]; };
+      const vIn = V(bs - 2), vOut = V(bs + 3), half = (vIn + vOut) / 2; let dd = bs + .5;
+      if (vIn - vOut > 25) for (let s2 = bs - 2; s2 <= bs + 2; s2++) { const v0 = V(s2), v1 = V(s2 + 1); if (v0 > half && half >= v1) { dd = s2 + (v0 - half) / (v0 - v1); break; } }
+      rows.push({ k, t, nx, ny, qx: x - cx, qy: y - cy, d: dd }); } }
   return { rows, cx, cy };
 }
 function edgeTrack(px) {
@@ -445,6 +453,10 @@ function edgeTrack(px) {
   for (let v = .1; v < 1; v += .2) for (let u = .1; u < 1; u += .2) { const z = g * u + h * v + 1, x = Math.round((a * u + b * v + c) / z * DW), y = Math.round((d * u + e * v + f) / z * DH);
     if (x < 0 || y < 0 || x >= DW || y >= DH) continue; seen++; if (mask[y * DW + x]) wh++; }
   if (!seen || (kind === 'face' && wh < .3 * seen)) return false;
+  // never let the outline end up sideways: the card's top edge must be one of its short sides
+  { const px0 = (i, j) => Math.hypot((nq[i][0] - nq[j][0]) * DW, (nq[i][1] - nq[j][1]) * DH), s0 = px0(0, 1) + px0(2, 3), s1 = px0(1, 2) + px0(3, 0);
+    if (s0 > 1.15 * s1) { const a = [nq[1], nq[2], nq[3], nq[0]], b = [nq[3], nq[0], nq[1], nq[2]], pick = (a[0][1] + a[1][1] <= b[0][1] + b[1][1]) ? a : b;
+      for (let i = 0; i < 4; i++) { nq[i] = pick[i]; quad[i] = pick[i].slice(); } } }
   // steady hand = heavy smoothing, real movement = follow immediately
   for (let i = 0; i < 4; i++) { const dpx = Math.hypot((nq[i][0] - quad[i][0]) * DW, (nq[i][1] - quad[i][1]) * DH), al = Math.min(1, Math.max(.2, (dpx - .4) / 2.5));
     quad[i] = [quad[i][0] + (nq[i][0] - quad[i][0]) * al, quad[i][1] + (nq[i][1] - quad[i][1]) * al]; }
