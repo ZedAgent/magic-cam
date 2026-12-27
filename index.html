@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#000000">
+<title>Camera</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
+    font-family: -apple-system, "SF Pro Text", system-ui, sans-serif; touch-action: manipulation; }
+  #app { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
+  #top { height: 56px; width: 100%; display: flex; align-items: center; justify-content: flex-end; padding: 0 16px; flex: none; }
+  .glass { background: rgba(60,60,60,.55); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); border-radius: 999px; }
+  #dots { width: 40px; height: 40px; display: grid; grid-template-columns: repeat(3, 4px); grid-template-rows: repeat(2, 4px);
+    gap: 4px; place-content: center; border: 0; padding: 0; }
+  #dots i { width: 4px; height: 4px; border-radius: 50%; background: #fff; }
+  #view { position: relative; width: 100vw; max-width: calc((100dvh - 250px) * .75); aspect-ratio: 3 / 4; background: #0b0b0b; overflow: hidden; flex: none; }
+  #gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #dbg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  #zoom { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 4px; padding: 4px; font-size: 12px; font-weight: 600; }
+  #zoom span { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; }
+  #zoom span.on { background: rgba(0,0,0,.45); color: #ffd60a; width: 36px; height: 36px; margin: -3px 0; }
+  #start { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: #8e8e93; font-size: 15px; padding: 24px; }
+  #bottom { flex: 1; width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: space-evenly; min-height: 170px; }
+  #modes { display: flex; gap: 22px; font-size: 13px; font-weight: 600; letter-spacing: .04em; padding: 8px 18px; }
+  #modes .on { color: #ffd60a; }
+  #row { width: 100%; display: flex; align-items: center; justify-content: space-around; padding: 0 18px; }
+  #thumb { width: 46px; height: 46px; border-radius: 9px; background: #1c1c1e; border: 0; }
+  #shutter { width: 74px; height: 74px; border-radius: 50%; border: 4px solid #fff; background: transparent; padding: 3px; }
+  #shutter i { display: block; width: 100%; height: 100%; border-radius: 50%; background: #fff; transition: transform .1s; }
+  #shutter:active i { transform: scale(.88); }
+  #flip { width: 46px; height: 46px; border: 0; display: grid; place-items: center; color: #fff; }
+  /* hidden trick menu */
+  #menu { position: fixed; inset: 0; background: rgba(0,0,0,.6); display: none; align-items: flex-end; z-index: 10; }
+  #menu.open { display: flex; }
+  #sheet { width: 100%; max-height: 88dvh; overflow: auto; background: #1c1c1e; border-radius: 18px 18px 0 0;
+    padding: 18px 18px calc(18px + env(safe-area-inset-bottom)); }
+  #sheet h2 { margin: 0 0 14px; font-size: 17px; }
+  .f { margin-bottom: 16px; }
+  .f > label { display: block; font-size: 12px; color: #8e8e93; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }
+  .seg { display: flex; background: #2c2c2e; border-radius: 9px; padding: 2px; }
+  .seg button { flex: 1; border: 0; background: transparent; color: #fff; font-size: 14px; padding: 8px 4px; border-radius: 7px; }
+  .seg button.on { background: #636366; }
+  select, .btn { font: inherit; font-size: 15px; color: #fff; background: #2c2c2e; border: 0; border-radius: 9px; padding: 10px 12px; }
+  .rowf { display: flex; gap: 8px; align-items: center; }
+  .rowf select { flex: 1; }
+  #prev { width: 64px; height: 90px; border-radius: 5px; background: #fff; flex: none; }
+  .btn.primary { background: #0a84ff; width: 100%; font-weight: 600; }
+  #status { font-size: 12px; color: #8e8e93; margin-top: 10px; min-height: 16px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="top"><button id="dots" class="glass" aria-label="Controls"><i></i><i></i><i></i><i></i><i></i><i></i></button></div>
+  <div id="view">
+    <canvas id="gl"></canvas>
+    <canvas id="dbg"></canvas>
+    <div id="zoom" class="glass"><span>.5</span><span class="on">1×</span><span>2</span></div>
+    <div id="start">Tap to start camera</div>
+  </div>
+  <div id="bottom">
+    <div id="modes" class="glass"><span>VIDEO</span><span class="on">PHOTO</span></div>
+    <div id="row">
+      <button id="thumb" aria-label="Last photo"></button>
+      <button id="shutter" aria-label="Shutter"><i></i></button>
+      <button id="flip" class="glass" aria-label="Flip camera">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 0 1 13.7-5.6L20 8.5"/><path d="M20 4v4.5h-4.5"/><path d="M20 12a8 8 0 0 1-13.7 5.6L4 15.5"/><path d="M4 20v-4.5h4.5"/></svg>
+      </button>
+    </div>
+  </div>
+</div>
+
+<div id="menu">
+  <div id="sheet">
+    <h2>Trick settings</h2>
+    <div class="f"><label>Show this card</label>
+      <div class="seg" id="srcSeg"><button data-v="deck">Built-in deck</button><button data-v="upload">My picture</button></div>
+    </div>
+    <div class="f rowf" id="deckRow">
+      <canvas id="prev" width="64" height="90"></canvas>
+      <select id="rank"></select><select id="suit"></select>
+    </div>
+    <div class="f rowf" id="upRow" style="display:none">
+      <canvas id="prev2" width="64" height="90" style="width:64px;height:90px;border-radius:5px;background:#333"></canvas>
+      <label class="btn" style="flex:1;text-align:center">Choose picture<input id="file" type="file" accept="image/*" hidden></label>
+    </div>
+    <div class="f"><label>Replace when the camera sees</label>
+      <div class="seg" id="sideSeg"><button data-v="face">A face</button><button data-v="back">A back</button><button data-v="any">Either</button></div>
+    </div>
+    <div class="f"><label>Keep fingers in front of the card</label>
+      <div class="seg" id="maskSeg"><button data-v="1">On</button><button data-v="0">Off</button></div>
+    </div>
+    <div class="f"><label>Show tracking outline (testing)</label>
+      <div class="seg" id="dbgSeg"><button data-v="1">On</button><button data-v="0">Off</button></div>
+    </div>
+    <button class="btn primary" id="arm">Reset trick &amp; close</button>
+    <div id="status"></div>
+  </div>
+</div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const CW = 500, CH = 700;           // card texture size
+const DW = 360, DH = 480;           // detector frame size (3:4, same crop as the viewfinder)
+
+/* ---------- settings ---------- */
+const S = Object.assign({ src: 'deck', rank: '7', suit: 'H', side: 'face', mask: '1', dbg: '0', img: null },
+  (() => { try { return JSON.parse(localStorage.getItem('mc.settings') || '{}'); } catch (e) { return {}; } })());
+const save = () => { try { localStorage.setItem('mc.settings', JSON.stringify(S)); } catch (e) {} };
+let armed = true;                   // true: overlay on. false: real card shown (after the shake)
+
+/* ---------- card face drawing ---------- */
+const RANKS = ['A','2','3','4','5','6','7','8','9','10','J','Q','K'];
+const SUITS = { S: ['\u2660', 'Spades'], H: ['\u2665', 'Hearts'], D: ['\u2666', 'Diamonds'], C: ['\u2663', 'Clubs'] };
+const L = [.3, .5, .7], col4 = x => [[x,.2],[x,.4],[x,.6],[x,.8]];
+const PIPS = {
+  A: [[.5,.5]], 2: [[.5,.2],[.5,.8]], 3: [[.5,.2],[.5,.5],[.5,.8]],
+  4: [[.3,.2],[.7,.2],[.3,.8],[.7,.8]], 5: [[.3,.2],[.7,.2],[.5,.5],[.3,.8],[.7,.8]],
+  6: [[.3,.2],[.7,.2],[.3,.5],[.7,.5],[.3,.8],[.7,.8]],
+  7: [[.3,.2],[.7,.2],[.5,.35],[.3,.5],[.7,.5],[.3,.8],[.7,.8]],
+  8: [[.3,.2],[.7,.2],[.5,.35],[.3,.5],[.7,.5],[.5,.65],[.3,.8],[.7,.8]],
+  9: [...col4(.3), ...col4(.7), [.5,.5]], 10: [...col4(.3), ...col4(.7), [.5,.3],[.5,.7]]
+};
+const cardCanvas = document.createElement('canvas'); cardCanvas.width = CW; cardCanvas.height = CH;
+function drawDeckCard(rank, suit) {
+  const c = cardCanvas.getContext('2d'), sym = SUITS[suit][0] + '\uFE0E';
+  c.setTransform(1,0,0,1,0,0); c.fillStyle = '#fff'; c.fillRect(0,0,CW,CH);
+  c.fillStyle = (suit === 'H' || suit === 'D') ? '#d40000' : '#111';
+  c.textAlign = 'center'; c.textBaseline = 'middle';
+  const index = () => { c.font = 'bold 74px Georgia, "Times New Roman", serif'; c.fillText(rank, 52, 62);
+                        c.font = '58px Georgia, "Times New Roman", serif'; c.fillText(sym, 52, 128); };
+  index(); c.save(); c.translate(CW, CH); c.rotate(Math.PI); index(); c.restore();
+  if (PIPS[rank]) {
+    c.font = (rank === 'A' ? 230 : 120) + 'px Georgia, "Times New Roman", serif';
+    for (const [x, y] of PIPS[rank]) { c.save(); c.translate(x * CW, y * CH); if (y > .5) c.rotate(Math.PI); c.fillText(sym, 0, 0); c.restore(); }
+  } else {
+    c.lineWidth = 5; c.strokeStyle = c.fillStyle; c.strokeRect(110, 100, CW - 220, CH - 200);
+    c.font = 'bold 250px Georgia, "Times New Roman", serif'; c.fillText(rank, CW / 2, CH / 2 - 40);
+    c.font = '130px Georgia, "Times New Roman", serif'; c.fillText(sym, CW / 2, CH / 2 + 130);
+  }
+}
+let cardDirty = true;
+function refreshCard() {
+  return new Promise(res => {
+    const done = () => { cardDirty = true;
+      for (const id of ['prev', 'prev2']) { const p = $(id).getContext('2d'); p.clearRect(0,0,64,90); p.drawImage(cardCanvas, 0, 0, 64, 90); }
+      res(); };
+    if (S.src === 'upload' && S.img) { const im = new Image(); im.onload = () => { cardCanvas.getContext('2d').drawImage(im, 0, 0, CW, CH); done(); };
+      im.onerror = () => { drawDeckCard(S.rank, S.suit); done(); }; im.src = S.img; }
+    else { drawDeckCard(S.rank, S.suit); done(); }
+  });
+}
+
+/* ---------- WebGL ---------- */
+const glc = $('gl'), gl = glc.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
+const VS = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';
+const FS = `precision highp float;
+uniform sampler2D uVid,uCard; uniform vec2 uRes,uPx; uniform vec4 uCrop; uniform mat3 uHinv;
+uniform float uAlpha,uMask; uniform vec3 uT0,uT1,uT2,uT3;
+vec3 vid(vec2 p){return texture2D(uVid,uCrop.xy+p*uCrop.zw).rgb;}
+float skin(vec3 c,vec3 t){vec3 n=c/max(t,vec3(.05));float mx=max(n.r,max(n.g,n.b)),mn=min(n.r,min(n.g,n.b));float s=(mx-mn)/max(mx,.001);
+ return smoothstep(.16,.26,s)*(1.-smoothstep(.62,.74,s))*step(n.b,n.g+.03)*step(n.g,n.r)*smoothstep(.25,.4,n.r);}
+void main(){
+ vec2 p=vec2(gl_FragCoord.x/uRes.x,1.-gl_FragCoord.y/uRes.y);
+ vec3 base=vid(p),col=base;
+ if(uAlpha>0.){vec3 q=uHinv*vec3(p,1.);
+  if(q.z>0.){vec2 uv=q.xy/q.z;
+   vec2 d=abs(uv-.5)*vec2(2.5,3.5)-vec2(1.25,1.75)+.13;
+   float sd=length(max(d,0.))+min(max(d.x,d.y),0.)-.13;
+   float inside=1.-smoothstep(-.03,.0,sd);
+   if(inside>0.){
+    vec2 w=clamp((uv-.25)*2.,0.,1.);
+    vec3 t=mix(mix(uT0,uT1,w.x),mix(uT2,uT3,w.x),w.y);
+    vec3 c=texture2D(uCard,clamp(uv,0.,1.)).rgb*t;
+    float m=0.;
+    if(uMask>.5){m=skin(base,t);
+     for(int i=0;i<8;i++){float a=float(i)*.7854;m=min(m,skin(vid(p+vec2(cos(a),sin(a))*uPx),t));}}
+    col=mix(base,c,inside*uAlpha*(1.-m));
+   }}}
+ gl_FragColor=vec4(col,1.);}`;
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.bindAttribLocation(prog, 0, 'a'); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const U = n => gl.getUniformLocation(prog, n);
+function mkTex(unit) { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D, k, v);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array([0,0,0])); return t; }
+const texVid = mkTex(0), texCard = mkTex(1);
+gl.uniform1i(U('uVid'), 0); gl.uniform1i(U('uCard'), 1);
+
+/* ---------- geometry helpers ---------- */
+// homography taking the unit square (0,0)(1,0)(1,1)(0,1) to quad q (4 [x,y]); returns its inverse, column-major for GLSL
+function invHomography(q) {
+  const [[x0,y0],[x1,y1],[x2,y2],[x3,y3]] = q;
+  const dx1 = x1 - x2, dx2 = x3 - x2, sx = x0 - x1 + x2 - x3, dy1 = y1 - y2, dy2 = y3 - y2, sy = y0 - y1 + y2 - y3;
+  const den = dx1 * dy2 - dx2 * dy1; if (Math.abs(den) < 1e-12) return null;
+  const g = (sx * dy2 - dx2 * sy) / den, h = (dx1 * sy - sx * dy1) / den;
+  const a = x1 - x0 + g * x1, b = x3 - x0 + h * x3, c = x0, d = y1 - y0 + g * y1, e = y3 - y0 + h * y3, f = y0;
+  const A = e - f * h, B = c * h - b, C = b * f - c * e, D = f * g - d, E = a - c * g, F = c * d - a * f, G = d * h - e * g, H = b * g - a * h, I = a * e - b * d;
+  return [A, D, G, B, E, H, C, F, I];   // inverse (adjugate; scale irrelevant), column-major
+}
+const applyInv = (m, x, y) => { const z = m[2] * x + m[5] * y + m[8]; return [(m[0] * x + m[3] * y + m[6]) / z, (m[1] * x + m[4] * y + m[7]) / z]; };
+const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+function hull(pts) {
+  pts.sort((a, b) => a[0] - b[0] || a[1] - b[1]); const h = [];
+  for (const p of pts) { while (h.length >= 2 && cross(h[h.length - 2], h[h.length - 1], p) <= 0) h.pop(); h.push(p); }
+  const t = h.length + 1;
+  for (let i = pts.length - 2; i >= 0; i--) { const p = pts[i]; while (h.length >= t && cross(h[h.length - 2], h[h.length - 1], p) <= 0) h.pop(); h.push(p); }
+  h.pop(); return h;
+}
+const polyArea = p => { let s = 0; for (let i = 0; i < p.length; i++) { const a = p[i], b = p[(i + 1) % p.length]; s += a[0] * b[1] - b[0] * a[1]; } return s / 2; };
+function lineFit(pts) { // returns [point, direction]
+  let mx = 0, my = 0; for (const p of pts) { mx += p[0]; my += p[1]; } mx /= pts.length; my /= pts.length;
+  let sxx = 0, sxy = 0, syy = 0; for (const p of pts) { const dx = p[0] - mx, dy = p[1] - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+  const th = .5 * Math.atan2(2 * sxy, sxx - syy); return [[mx, my], [Math.cos(th), Math.sin(th)]];
+}
+function intersect(l1, l2) { const [p, r] = l1, [q, s] = l2, den = r[0] * s[1] - r[1] * s[0]; if (Math.abs(den) < 1e-9) return null;
+  const t = ((q[0] - p[0]) * s[1] - (q[1] - p[1]) * s[0]) / den; return [p[0] + t * r[0], p[1] + t * r[1]]; }
+
+/* ---------- card detector: finds the biggest bright, colourless, card-shaped quad ---------- */
+const det = document.createElement('canvas'); det.width = DW; det.height = DH;
+const dctx = det.getContext('2d', { willReadFrequently: true });
+const N = DW * DH, val = new Uint8Array(N), mask = new Uint8Array(N), queue = new Int32Array(N);
+function detect(px) {
+  const hist = new Uint32Array(256);
+  for (let i = 0, j = 0; i < N; i++, j += 4) { const r = px[j], g = px[j + 1], b = px[j + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    val[i] = mx; hist[mx]++; mask[i] = (mx - mn) < .3 * mx ? 1 : 0; }
+  // Otsu threshold + bright percentile, so it adapts to the light level
+  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let wB = 0, sB = 0, best = 0, otsu = 128, acc = 0, p98 = 255;
+  for (let i = 0; i < 256; i++) { wB += hist[i]; if (!wB) continue; const wF = N - wB; if (!wF) break; sB += i * hist[i];
+    const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF); if (v > best) { best = v; otsu = i; } }
+  for (let i = 255; i >= 0; i--) { acc += hist[i]; if (acc > N * .02) { p98 = i; break; } }
+  const thr = Math.max(otsu, .6 * p98, 50);
+  for (let i = 0; i < N; i++) mask[i] = mask[i] && val[i] > thr ? 1 : 0;
+  // connected components (mask: 1 = unvisited white, 2 = visited)
+  const comps = [];
+  for (let s = 0, qh = 0; s < N; s++) { if (mask[s] !== 1) continue;
+    const start = qh; let qt = qh; queue[qt++] = s; mask[s] = 2;
+    while (qh < qt) { const i = queue[qh++], x = i % DW;
+      if (x > 0 && mask[i - 1] === 1) { mask[i - 1] = 2; queue[qt++] = i - 1; }
+      if (x < DW - 1 && mask[i + 1] === 1) { mask[i + 1] = 2; queue[qt++] = i + 1; }
+      if (i >= DW && mask[i - DW] === 1) { mask[i - DW] = 2; queue[qt++] = i - DW; }
+      if (i < N - DW && mask[i + DW] === 1) { mask[i + DW] = 2; queue[qt++] = i + DW; } }
+    if (qt - start >= N * .005) comps.push([start, qt]);
+  }
+  comps.sort((a, b) => (b[1] - b[0]) - (a[1] - a[0]));
+  for (const [s, e] of comps.slice(0, 3)) { const r = quadOf(s, e, px); if (r) return r; }
+  return null;
+}
+function quadOf(s, e, px) {
+  const bnd = []; let touch = 0;
+  for (let k = s; k < e; k++) { const i = queue[k], x = i % DW, y = (i / DW) | 0;
+    if (x === 0 || y === 0 || x === DW - 1 || y === DH - 1) { touch++; bnd.push([x, y]); continue; }
+    if (!mask[i - 1] || !mask[i + 1] || !mask[i - DW] || !mask[i + DW]) bnd.push([x, y]); }
+  if (touch > 40 || bnd.length < 30) return null;          // running off the edge of the picture: not a whole card
+  const h = hull(bnd.slice()); if (h.length < 4) return null;
+  let A = 0, C = 0, bd = 0;
+  for (let i = 0; i < h.length; i++) for (let j = i + 1; j < h.length; j++) { const d = dist(h[i], h[j]); if (d > bd) { bd = d; A = i; C = j; } }
+  let B = -1, D = -1, bp = 0, bn = 0;
+  for (let i = 0; i < h.length; i++) { const c = cross(h[A], h[C], h[i]); if (c > bp) { bp = c; B = i; } if (c < bn) { bn = c; D = i; } }
+  if (B < 0 || D < 0) return null;
+  let q = [h[A], h[B], h[C], h[D]]; if (polyArea(q) < 0) q = [q[0], q[3], q[2], q[1]];   // clockwise on screen
+  const aq = Math.abs(polyArea(q)), ah = Math.abs(polyArea(h));
+  if (aq / ah < .8) return null;
+  // sharpen corners: fit a line to the outline along each side, intersect neighbours
+  const lines = [];
+  for (let k = 0; k < 4; k++) { const a = q[k], b = q[(k + 1) % 4], len = dist(a, b), ux = (b[0] - a[0]) / len, uy = (b[1] - a[1]) / len, on = [];
+    for (const p of bnd) { const dx = p[0] - a[0], dy = p[1] - a[1], t = (dx * ux + dy * uy) / len; if (t > .12 && t < .88 && Math.abs(dx * uy - dy * ux) < 3) on.push(p); }
+    lines.push(on.length >= 8 ? lineFit(on) : [a, [ux, uy]]); }
+  const rq = q.map((c, k) => { const p = intersect(lines[(k + 3) % 4], lines[k]); return p && dist(p, c) < 10 ? p : c; });
+  const s0 = (dist(rq[0], rq[1]) + dist(rq[2], rq[3])) / 2, s1 = (dist(rq[1], rq[2]) + dist(rq[3], rq[0])) / 2;
+  const lo = Math.min(s0, s1), hi = Math.max(s0, s1);
+  if (lo < 24 || hi / lo < 1.08 || hi / lo > 2.1) return null;
+  const fill = (e - s) / ah;
+  return { q: rq, shortFirst: s0 < s1, kind: fill > .38 ? 'face' : 'back', s, e };
+}
+// lighting: average colour of the card's white areas in each quarter of the card
+function tints(r, hinv, px) {
+  const acc = [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]], all = [0,0,0,0];
+  for (let k = r.s; k < r.e; k += 3) { const i = queue[k], x = (i % DW + .5) / DW, y = (((i / DW) | 0) + .5) / DH, uv = applyInv(hinv, x, y);
+    const a = acc[(uv[0] > .5 ? 1 : 0) + (uv[1] > .5 ? 2 : 0)], j = i * 4;
+    a[0] += px[j]; a[1] += px[j + 1]; a[2] += px[j + 2]; a[3]++; all[0] += px[j]; all[1] += px[j + 1]; all[2] += px[j + 2]; all[3]++; }
+  return acc.map(a => { const b = a[3] > 15 ? a : all; return [b[0] / b[3] / 255, b[1] / b[3] / 255, b[2] / b[3] / 255]; });
+}
+
+/* ---------- tracking state ---------- */
+let quad = null, tint = null, lastSeen = -1e9, alpha = 0, kind = '';
+function track(r, px, now) {
+  // choose which corner is the card's top-left: top edge must be a short side
+  let cands = r.shortFirst ? [0, 2] : [1, 3], q;
+  const rot = k => [0, 1, 2, 3].map(i => r.q[(i + k) % 4].map((v, ax) => v / (ax ? DH : DW)));
+  const fresh = !quad || now - lastSeen > 400;
+  if (fresh) { const a = rot(cands[0]), b = rot(cands[1]); q = (a[0][1] + a[1][1] <= b[0][1] + b[1][1]) ? a : b; }
+  else { let bd = 1e9; for (const k of [0, 1, 2, 3]) { const c = rot(k); let d = 0; for (let i = 0; i < 4; i++) d += dist(c[i], quad[i]); if (d < bd) { bd = d; q = c; } } }
+  const hinv = invHomography(q); if (!hinv) return;
+  const t = tints(r, hinv, px);
+  if (fresh) { quad = q; tint = t; }
+  else { for (let i = 0; i < 4; i++) { const a = Math.min(1, Math.max(.3, dist(q[i], quad[i]) * 60));
+           quad[i] = [quad[i][0] + (q[i][0] - quad[i][0]) * a, quad[i][1] + (q[i][1] - quad[i][1]) * a]; }
+         tint = tint.map((c, i) => c.map((v, j) => v + (t[i][j] - v) * .25)); }
+  lastSeen = now; kind = r.kind;
+}
+
+/* ---------- camera + render loop ---------- */
+const video = document.createElement('video'); video.playsInline = true; video.muted = true;
+let facing = 'environment', stream = null, lastT = 0;
+async function startCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: facing, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+  video.srcObject = stream; await video.play();
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  const vw = video.videoWidth, vh = video.videoHeight; if (!vw || video.readyState < 2) return;
+  const dt = Math.min(.1, (now - lastT) / 1000); lastT = now;
+  const dpr = Math.min(2, window.devicePixelRatio || 1), w = Math.round(glc.clientWidth * dpr), h = Math.round(glc.clientHeight * dpr);
+  if (glc.width !== w || glc.height !== h) { glc.width = w; glc.height = h; }
+  const av = vw / vh, crop = av > .75 ? [(1 - .75 / av) / 2, 0, .75 / av, 1] : [0, (1 - av / .75) / 2, 1, av / .75];
+  // detect
+  dctx.drawImage(video, crop[0] * vw, crop[1] * vh, crop[2] * vw, crop[3] * vh, 0, 0, DW, DH);
+  const px = dctx.getImageData(0, 0, DW, DH).data, r = detect(px);
+  if (r && (S.side === 'any' || S.side === r.kind)) track(r, px, now);
+  const want = armed && quad && now - lastSeen < 250;
+  alpha = want ? 1 : Math.max(0, alpha - dt / .12);
+  // draw
+  gl.viewport(0, 0, w, h);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texVid);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
+  if (cardDirty) { gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texCard);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, cardCanvas); cardDirty = false; }
+  gl.uniform2f(U('uRes'), w, h); gl.uniform4fv(U('uCrop'), crop); gl.uniform2f(U('uPx'), 4 * dpr / w, 4 * dpr / h);
+  gl.uniform1f(U('uAlpha'), quad ? alpha : 0); gl.uniform1f(U('uMask'), +S.mask);
+  if (quad) { gl.uniformMatrix3fv(U('uHinv'), false, invHomography(quad) || [1,0,0,0,1,0,0,0,1]);
+    ['uT0', 'uT1', 'uT2', 'uT3'].forEach((n, i) => gl.uniform3fv(U(n), tint[i])); }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  // testing outline
+  const dc = $('dbg'); if (dc.width !== w) { dc.width = w; dc.height = h; }
+  const g = dc.getContext('2d'); g.clearRect(0, 0, w, h);
+  if (S.dbg === '1' && quad && now - lastSeen < 250) { g.strokeStyle = '#0f0'; g.lineWidth = 2 * dpr; g.beginPath();
+    quad.forEach((p, i) => g[i ? 'lineTo' : 'moveTo'](p[0] * w, p[1] * h)); g.closePath(); g.stroke();
+    g.fillStyle = '#0f0'; g.font = 12 * dpr + 'px sans-serif'; g.fillText(kind + (armed ? ' · armed' : ' · revealed'), quad[0][0] * w, quad[0][1] * h - 6 * dpr); }
+  window.__dbg = { quad, kind, armed, alpha, tint };
+}
+
+/* ---------- the change: shake (or shutter) ---------- */
+function reveal() { armed = false; }
+function rearm() { armed = true; }
+let hits = [];
+function onMotion(e) {
+  const a = e.acceleration && e.acceleration.x != null ? e.acceleration : null; if (!a) return;
+  if (Math.hypot(a.x, a.y, a.z) > 13) { const t = performance.now(); hits = hits.filter(h => t - h < 600); hits.push(t); if (hits.length >= 3 && armed) reveal(); }
+}
+async function begin() {
+  $('start').textContent = '';
+  try { if (window.DeviceMotionEvent && DeviceMotionEvent.requestPermission) await DeviceMotionEvent.requestPermission(); } catch (e) {}
+  window.addEventListener('devicemotion', onMotion);
+  try { await startCam(); $('start').style.display = 'none'; requestAnimationFrame(frame); }
+  catch (e) { $('start').textContent = 'Camera not available: ' + e.message; }
+}
+$('start').addEventListener('click', begin, { once: true });
+$('shutter').addEventListener('click', reveal);
+$('thumb').addEventListener('click', rearm);
+$('flip').addEventListener('click', () => { facing = facing === 'environment' ? 'user' : 'environment'; if (stream) startCam().catch(() => {}); });
+
+/* ---------- hidden menu ---------- */
+function seg(id, key, after) { const el = $(id), paint = () => el.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.v === S[key]));
+  el.addEventListener('click', e => { const v = e.target.dataset && e.target.dataset.v; if (v == null) return; S[key] = v; save(); paint(); after && after(); }); paint(); }
+const showSrc = () => { $('deckRow').style.display = S.src === 'deck' ? 'flex' : 'none'; $('upRow').style.display = S.src === 'upload' ? 'flex' : 'none'; refreshCard(); };
+seg('srcSeg', 'src', showSrc); seg('sideSeg', 'side'); seg('maskSeg', 'mask'); seg('dbgSeg', 'dbg');
+RANKS.forEach(r => $('rank').add(new Option(r, r))); Object.keys(SUITS).forEach(s => $('suit').add(new Option(SUITS[s][1], s)));
+$('rank').value = S.rank; $('suit').value = S.suit;
+for (const k of ['rank', 'suit']) $(k).addEventListener('change', () => { S[k] = $(k).value; save(); refreshCard(); });
+$('file').addEventListener('change', e => { const f = e.target.files[0]; if (!f) return;
+  const im = new Image(); im.onload = () => { const c = document.createElement('canvas'); c.width = CW; c.height = CH;
+    const sc = Math.max(CW / im.width, CH / im.height), w = im.width * sc, h = im.height * sc;
+    c.getContext('2d').drawImage(im, (CW - w) / 2, (CH - h) / 2, w, h); S.img = c.toDataURL('image/jpeg', .85); S.src = 'upload'; save();
+    URL.revokeObjectURL(im.src); refreshCard(); $('status').textContent = 'Picture saved on this phone.'; };
+  im.src = URL.createObjectURL(f); });
+$('dots').addEventListener('click', () => $('menu').classList.add('open'));
+$('arm').addEventListener('click', () => { rearm(); $('menu').classList.remove('open'); });
+$('menu').addEventListener('click', e => { if (e.target === $('menu')) $('menu').classList.remove('open'); });
+showSrc();
+</script>
+</body>
+</html>
