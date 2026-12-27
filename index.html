@@ -240,7 +240,7 @@ function detect(px) {
   for (let i = 0; i < 256; i++) { wB += hist[i]; if (!wB) continue; const wF = N - wB; if (!wF) break; sB += i * hist[i];
     const mB = sB / wB, mF = (sum - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF); if (v > best) { best = v; otsu = i; } }
   for (let i = 255; i >= 0; i--) { acc += hist[i]; if (acc > N * .02) { p98 = i; break; } }
-  const thr = Math.max(otsu, .6 * p98, 50);
+  const thr = Math.max(otsu, .6 * p98, 50); lastThr = thr;
   for (let i = 0; i < N; i++) mask[i] = mask[i] && val[i] > thr ? 1 : 0;
   // connected components (mask: 1 = unvisited white, 2 = visited)
   const comps = [];
@@ -321,44 +321,50 @@ function fingers(hinv, t, px) {
 }
 
 /* ---------- tracking state ---------- */
-let quad = null, tint = null, lastSeen = -1e9, alpha = 0, kind = '';
+let quad = null, tint = null, lastSeen = -1e9, alpha = 0, kind = '', lastThr = 128, disagree = 0;
 function track(r, px, now) {
   // choose which corner is the card's top-left: top edge must be a short side
   let cands = r.shortFirst ? [0, 2] : [1, 3], q;
   const rot = k => [0, 1, 2, 3].map(i => r.q[(i + k) % 4].map((v, ax) => v / (ax ? DH : DW)));
-  const fresh = !quad || now - lastSeen > 600;
+  const fresh = !quad || now - lastSeen > 2000;
   if (fresh) { const a = rot(cands[0]), b = rot(cands[1]); q = (a[0][1] + a[1][1] <= b[0][1] + b[1][1]) ? a : b; }
   else { let bd = 1e9; for (const k of [0, 1, 2, 3]) { const c = rot(k); let d = 0; for (let i = 0; i < 4; i++) d += dist(c[i], quad[i]); if (d < bd) { bd = d; q = c; } } }
   const hinv = invHomography(q); if (!hinv) return;
   const t = tints(r, hinv, px);
-  if (fresh) { quad = q; tint = t; }
-  else { for (let i = 0; i < 4; i++) { const a = Math.min(1, Math.max(.3, dist(q[i], quad[i]) * 60));
-           quad[i] = [quad[i][0] + (q[i][0] - quad[i][0]) * a, quad[i][1] + (q[i][1] - quad[i][1]) * a]; }
-         tint = tint.map((c, i) => c.map((v, j) => v + (t[i][j] - v) * .25)); }
+  quad = q; tint = t;
   const hs = invHomography(quad); if (hs) fingers(hs, tint, px);
   lastSeen = now; kind = r.kind;
 }
 
-// When the whole-card detector fails (card partly off screen, corner covered, motion blur) keep following
-// the card by sliding the last known outline onto whatever card edges are still visible.
+// Once a card is locked on, follow it from frame to frame by sliding the last outline onto the card's edges.
+// Dozens of edge measurements are averaged, so this is far steadier than re-finding the card from scratch,
+// and it keeps working when the card is partly off screen or a corner is covered.
+function edgeSamples(P, R, per) {
+  const white = (x, y) => x >= 0 && y >= 0 && x < DW && y < DH && mask[y * DW + x] !== 0;
+  const cx = (P[0][0] + P[1][0] + P[2][0] + P[3][0]) / 4, cy = (P[0][1] + P[1][1] + P[2][1] + P[3][1]) / 4, rows = [];
+  for (let k = 0; k < 4; k++) { const a = P[k], b = P[(k + 1) % 4], len = dist(a, b); if (len < 10) return null;
+    let nx = (b[1] - a[1]) / len, ny = -(b[0] - a[0]) / len;
+    if (nx * ((a[0] + b[0]) / 2 - cx) + ny * ((a[1] + b[1]) / 2 - cy) < 0) { nx = -nx; ny = -ny; }
+    for (let j = 1; j <= per; j++) { const t = j / (per + 1), x = a[0] + (b[0] - a[0]) * t, y = a[1] + (b[1] - a[1]) * t;
+      if (x < 3 || y < 3 || x > DW - 4 || y > DH - 4) continue;
+      let bs = null;
+      const at = s2 => [Math.round(x + s2 * nx), Math.round(y + s2 * ny)];
+      for (let s2 = -R; s2 <= R; s2++) { if (bs !== null && Math.abs(s2 + .5) >= Math.abs(bs + .5)) continue;
+        const p0 = at(s2 - 1), p1 = at(s2), p2 = at(s2 + 1), p3 = at(s2 + 2);
+        if (white(p0[0], p0[1]) && white(p1[0], p1[1]) && !white(p2[0], p2[1]) && !white(p3[0], p3[1])) bs = s2; }
+      if (bs === null) continue;
+      const o = at(bs + 3); if (o[0] <= 0 || o[1] <= 0 || o[0] >= DW - 1 || o[1] >= DH - 1) continue;   // that "edge" is the edge of the picture
+      const pi = at(bs), po = at(bs + 1), vi = val[pi[1] * DW + pi[0]], vo = val[po[1] * DW + po[0]];
+      const frac = vi > lastThr && lastThr >= vo ? (vi - lastThr) / (vi - vo) : .5;                      // sub-pixel edge position
+      rows.push({ k, t, nx, ny, qx: x - cx, qy: y - cy, d: bs + frac }); } }
+  return { rows, cx, cy };
+}
 function edgeTrack(px) {
-  const P = quad.map(p => [p[0] * DW, p[1] * DH]), white = (x, y) => { x |= 0; y |= 0; return x >= 0 && y >= 0 && x < DW && y < DH && mask[y * DW + x] !== 0; };
-  const R = 14;
+  const P = quad.map(p => [p[0] * DW, p[1] * DH]);
+  // 1) move / turn / resize the whole outline to fit the visible edges
   for (let it = 0; it < 2; it++) {
-    const cx = (P[0][0] + P[1][0] + P[2][0] + P[3][0]) / 4, cy = (P[0][1] + P[1][1] + P[2][1] + P[3][1]) / 4, rows = [];
-    for (let k = 0; k < 4; k++) { const a = P[k], b = P[(k + 1) % 4], len = dist(a, b); if (len < 10) return false;
-      let nx = (b[1] - a[1]) / len, ny = -(b[0] - a[0]) / len;
-      if (nx * ((a[0] + b[0]) / 2 - cx) + ny * ((a[1] + b[1]) / 2 - cy) < 0) { nx = -nx; ny = -ny; }
-      for (let j = 1; j <= 14; j++) { const t = j / 15, x = a[0] + (b[0] - a[0]) * t, y = a[1] + (b[1] - a[1]) * t;
-        if (x < 3 || y < 3 || x > DW - 4 || y > DH - 4) continue;
-        let bestS = null;
-        for (let s2 = -R; s2 <= R; s2++) { if (bestS !== null && Math.abs(s2 + .5) >= Math.abs(bestS + .5)) continue;
-          if (white(x + (s2 - 1) * nx, y + (s2 - 1) * ny) && white(x + s2 * nx, y + s2 * ny) && !white(x + (s2 + 1) * nx, y + (s2 + 1) * ny) && !white(x + (s2 + 2) * nx, y + (s2 + 2) * ny)) bestS = s2; }
-        if (bestS === null) continue;
-        const ox = Math.round(x + (bestS + 3) * nx), oy = Math.round(y + (bestS + 3) * ny);
-        if (ox <= 0 || oy <= 0 || ox >= DW - 1 || oy >= DH - 1) continue;        // "edge" is really the edge of the picture
-        rows.push([nx, ny, nx * (x - cx) + ny * (y - cy), -nx * (y - cy) + ny * (x - cx), bestS + .5]); } }
-    if (rows.length < 8) return false;
+    const es = edgeSamples(P, it ? 6 : 16, 16); if (!es || es.rows.length < 8) return false;
+    const rows = es.rows.map(w => [w.nx, w.ny, w.nx * w.qx + w.ny * w.qy, -w.nx * w.qy + w.ny * w.qx, w.d]);
     let sol = null, use = rows;
     for (let pass = 0; pass < 2; pass++) {
       const A = [[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0]], n = use.length, r2 = 60 * 60;
@@ -368,18 +374,41 @@ function edgeTrack(px) {
         if (Math.abs(A[i][i]) < 1e-9) return false;
         for (let k = 0; k < 4; k++) if (k !== i) { const f = A[k][i] / A[i][i]; for (let j = i; j < 5; j++) A[k][j] -= f * A[i][j]; } }
       sol = A.map((row, i) => row[4] / row[i]);
-      if (pass === 0) { const keep = rows.filter(w => Math.abs(w[0] * sol[0] + w[1] * sol[1] + w[2] * sol[2] + w[3] * sol[3] - w[4]) < 4); if (keep.length < 8) return false; use = keep; }
+      if (pass === 0) { const keep = rows.filter(w => Math.abs(w[0] * sol[0] + w[1] * sol[1] + w[2] * sol[2] + w[3] * sol[3] - w[4]) < 3); if (keep.length < 8) return false; use = keep; }
     }
     const [tx, ty, sc, th] = sol; if (Math.abs(sc) > .25 || Math.abs(th) > .4) return false;
-    for (const p of P) { const qx = p[0] - cx, qy = p[1] - cy; p[0] += tx + sc * qx - th * qy; p[1] += ty + th * qx + sc * qy; }
+    for (const p of P) { const qx = p[0] - es.cx, qy = p[1] - es.cy; p[0] += tx + sc * qx - th * qy; p[1] += ty + th * qx + sc * qy; }
+  }
+  // 2) fine-tune each side that is clearly visible (this is what follows the card tilting)
+  const es = edgeSamples(P, 5, 20);
+  if (es) { const lines = [null, null, null, null];
+    for (let k = 0; k < 4; k++) { let pts = es.rows.filter(w => w.k === k), al = 0, be = 0;
+      for (let pass = 0; pass < 3 && pts.length >= 8; pass++) { let n = pts.length, st = 0, sd = 0, stt = 0, std = 0;
+        for (const w of pts) { st += w.t; sd += w.d; stt += w.t * w.t; std += w.t * w.d; }
+        const den = n * stt - st * st; if (Math.abs(den) < 1e-6) { pts = []; break; }
+        be = (n * std - st * sd) / den; al = (sd - be * st) / n;
+        if (pass < 2) pts = pts.filter(w => Math.abs(al + be * w.t - w.d) < (pass ? .8 : 1.6)); }
+      if (pts.length < 8) continue;
+      let t0 = 1, t1 = 0; for (const w of pts) { t0 = Math.min(t0, w.t); t1 = Math.max(t1, w.t); } if (t1 - t0 < .45) continue;
+      const a = P[k], b = P[(k + 1) % 4], nx = pts[0].nx, ny = pts[0].ny, a2 = [a[0] + nx * al, a[1] + ny * al], b2 = [b[0] + nx * (al + be), b[1] + ny * (al + be)];
+      lines[k] = [a2, [b2[0] - a2[0], b2[1] - a2[1]], b2]; }
+    const Q = P.map((p, k) => { const prev = lines[(k + 3) % 4], next = lines[k];
+      if (prev && next) { const x = intersect(prev, next); return x && dist(x, p) < 8 ? x : p; }
+      if (next) return next[0]; if (prev) return prev[2]; return p; });
+    const s0 = (dist(Q[0], Q[1]) + dist(Q[2], Q[3])) / 2, s1 = (dist(Q[1], Q[2]) + dist(Q[3], Q[0])) / 2, ratio = Math.max(s0, s1) / Math.min(s0, s1);
+    if (polyArea(Q) > 200 && ratio > 1.05 && ratio < 2.3 && [0, 1, 2, 3].every(k => cross(Q[k], Q[(k + 1) % 4], Q[(k + 2) % 4]) > 0)) for (let k = 0; k < 4; k++) P[k] = Q[k];
   }
   // sanity: the part of the card still on screen should look like a card
   const nq = P.map(p => [p[0] / DW, p[1] / DH]), hinv = invHomography(nq); if (!hinv) return false;
   const [a, b, c, d, e, f, g, h] = hinv.fwd; let seen = 0, wh = 0;
-  for (let v = .1; v < 1; v += .2) for (let u = .1; u < 1; u += .2) { const z = g * u + h * v + 1, x = (a * u + b * v + c) / z * DW, y = (d * u + e * v + f) / z * DH;
-    if (x < 0 || y < 0 || x >= DW || y >= DH) continue; seen++; if (white(x, y)) wh++; }
+  for (let v = .1; v < 1; v += .2) for (let u = .1; u < 1; u += .2) { const z = g * u + h * v + 1, x = Math.round((a * u + b * v + c) / z * DW), y = Math.round((d * u + e * v + f) / z * DH);
+    if (x < 0 || y < 0 || x >= DW || y >= DH) continue; seen++; if (mask[y * DW + x]) wh++; }
   if (!seen || (kind === 'face' && wh < .3 * seen)) return false;
-  quad = nq; fingers(hinv, tint, px); return true;
+  // steady hand = heavy smoothing, real movement = follow immediately
+  for (let i = 0; i < 4; i++) { const dpx = Math.hypot((nq[i][0] - quad[i][0]) * DW, (nq[i][1] - quad[i][1]) * DH), al = Math.min(1, Math.max(.2, (dpx - .4) / 2.5));
+    quad[i] = [quad[i][0] + (nq[i][0] - quad[i][0]) * al, quad[i][1] + (nq[i][1] - quad[i][1]) * al]; }
+  const hs = invHomography(quad); if (hs) fingers(hs, tint, px);
+  return true;
 }
 
 /* ---------- camera + render loop ---------- */
@@ -401,11 +430,15 @@ function frame(now) {
   dctx.drawImage(video, crop[0] * vw, crop[1] * vh, crop[2] * vw, crop[3] * vh, 0, 0, DW, DH);
   const px = dctx.getImageData(0, 0, DW, DH).data, r = detect(px);
   const live = quad && now - lastSeen < 600;
-  let near = false;
-  if (r && live) { const c = k => (r.q[0][k] + r.q[1][k] + r.q[2][k] + r.q[3][k]) / 4 / (k ? DH : DW) - (quad[0][k] + quad[1][k] + quad[2][k] + quad[3][k]) / 4;
-    near = Math.hypot(c(0), c(1)) < .2; }
-  if (r && (near || (!live && (S.side === 'any' || S.side === r.kind)))) track(r, px, now);
-  else if (live && edgeTrack(px)) lastSeen = now;
+  if (live) {
+    if (edgeTrack(px)) { lastSeen = now;
+      // the from-scratch detector is only a cross-check now: refresh the lighting, and re-lock if the two disagree for a while
+      if (r) { let best = 1e9; for (let k = 0; k < 4; k++) { let dd = 0; for (let i = 0; i < 4; i++) dd += Math.hypot(r.q[(i + k) % 4][0] - quad[i][0] * DW, r.q[(i + k) % 4][1] - quad[i][1] * DH); best = Math.min(best, dd / 4); }
+        if (best < 6) { disagree = 0; const hs = invHomography(quad); if (hs) { const t = tints(r, hs, px); tint = tint.map((c, i) => c.map((v, j) => v + (t[i][j] - v) * .2)); } }
+        else if (best < 60 && ++disagree > 8) { disagree = 0; track(r, px, now); } } }
+    else if (r) { const c = k => (r.q[0][k] + r.q[1][k] + r.q[2][k] + r.q[3][k]) / 4 / (k ? DH : DW) - (quad[0][k] + quad[1][k] + quad[2][k] + quad[3][k]) / 4;
+      if (Math.hypot(c(0), c(1)) < .2) { track(r, px, now); } }
+  } else if (r && (S.side === 'any' || S.side === r.kind)) track(r, px, now);
   // no fading: the replacement is either fully there or gone
   alpha = armed && quad && now - lastSeen < 600 ? 1 : 0;
   // draw
